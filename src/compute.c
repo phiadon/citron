@@ -38,6 +38,9 @@ struct Compute {
     VkDescriptorPool descriptors;
     VkDescriptorSet set;
     VkCommandPool commands;
+    // One incoming residual transfer per recorded schedule at a GPU boundary.
+    struct { VkCommandBuffer cmd; void *from, *to; uint32_t bytes; } bridge[2+EXTRA_COMMANDS];
+    unsigned bridges;
     VkCommandBuffer cmd, decode_cmd, prompt_cmd, extra[EXTRA_COMMANDS];
     VkQueryPool timers;
     float timestamp_ns;
@@ -668,6 +671,21 @@ int citron_bind_shared_buffer(Compute *dst, uint32_t binding, Compute *src) {
 }
 
 void citron_link(Compute *dst, Compute *src, uint64_t input, uint64_t output, uint32_t bytes) {
+    if (dst->device != src->device) {
+        void *from = citron_transfer_address(src,output,bytes);
+        void *to = citron_transfer_address(dst,input,bytes);
+        if (!from || !to || dst->bridges >= 2+EXTRA_COMMANDS) {
+            dst->invalid_transfer = 1;
+            return;
+        }
+        unsigned k = dst->bridges++;
+        dst->bridge[k].cmd = dst->cmd;
+        dst->bridge[k].from = from;
+        dst->bridge[k].to = to;
+        dst->bridge[k].bytes = bytes;
+        citron_input(dst,input,bytes);
+        return;
+    }
     memory_barrier(dst->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                    VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -743,6 +761,7 @@ void citron_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count)
 // the result. A speculative round can restore, checkpoint and verify here.
 static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n) {
     if (!count || !n || n > 3) return VK_ERROR_INITIALIZATION_FAILED;
+    VkQueue queue = groups[0]->queue;
     VkCommandBuffer cmds[n * count];
     uint32_t total = 0;
     for (uint32_t s = 0; s < n; ++s) {
@@ -753,12 +772,25 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
             VkCommandBuffer cmd = mode >= 2 ? c->extra[mode-2] :
                                   mode == 1 ? c->prompt_cmd : (c->decode_cmd ? c->decode_cmd : c->cmd);
             if (!cmd) return VK_ERROR_INITIALIZATION_FAILED;
+            if (queue != c->queue) {
+                VkSubmitInfo batch = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = total, .pCommandBuffers = cmds};
+                VkResult status = vkQueueSubmit(queue, 1, &batch, VK_NULL_HANDLE);
+                if (status != VK_SUCCESS) return status;
+                status = vkQueueWaitIdle(queue);
+                if (status != VK_SUCCESS) return status;
+                total = 0;
+                queue = c->queue;
+                // Snapshot/restore schedules have no residual dependency.
+                for (unsigned k=0; k<c->bridges; ++k)
+                    if (c->bridge[k].cmd == cmd)
+                        memcpy(c->bridge[k].to,c->bridge[k].from,c->bridge[k].bytes);
+            }
             cmds[total++] = cmd;
         }
     }
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = total, .pCommandBuffers = cmds};
-    VkResult rc = vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE);
-    return rc == VK_SUCCESS ? vkQueueWaitIdle(groups[0]->queue) : rc;
+    VkResult rc = vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE);
+    return rc == VK_SUCCESS ? vkQueueWaitIdle(queue) : rc;
 }
 
 int citron_run_chain(Compute **groups, uint32_t count, int mode) {

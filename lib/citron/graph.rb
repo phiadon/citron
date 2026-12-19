@@ -79,7 +79,7 @@ module Citron
       pos
     end
 
-    attr_accessor :workspace_bytes
+    attr_accessor :workspace_bytes, :bridge_in, :bridge_out
 
     def shader_path(name)
       dir = workspace_bytes && name != 'qwen4_loop' ? 'workspace' : '.'
@@ -88,7 +88,7 @@ module Citron
 
     def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil)
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
-      Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime) do |ctx, arena|
+      Compute.open(arena_bytes, paths.shift, parent: (bridge_in ? nil : previous&.first), gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime) do |ctx, arena|
         @ctx = ctx
         name = Compute.device_name(ctx).to_s
         masks = workspace_masks if workspace_bytes
@@ -132,8 +132,8 @@ module Citron
         if resident
           Compute.check(@owner ? Compute.upload_region(ctx,@owner.ctx,@region_start*4) : Compute.upload(ctx))
           ranges = [[@position,@batch]] + extra_inputs.map { |addr,n| [addr,n*@batch] }
-          ranges << [@input,input_width*@batch] unless previous
-          ranges << [@output,@output_size*@batch] if readback
+          ranges << [@input,input_width*@batch] if !previous || bridge_in
+          ranges << [@output,@output_size*@batch] if readback || bridge_out
           if lifetime && !@kv_layout.empty?
             offset,stride, = @kv_layout.first
             @kv_scratch = [offset, [1024**2, @capacity*stride].min]
@@ -148,7 +148,7 @@ module Citron
         record_input_transform(ctx,1)
         record_scalar_grids(ctx)
         record_aux_outputs(ctx,1) if resident
-        Compute.output(ctx, @output * 4, @output_size * 4) if resident && readback
+        Compute.output(ctx, @output * 4, @output_size * 4) if resident && (readback || bridge_out)
         Compute.check(Compute.finish(ctx))
         if @batch > 1
           Compute.check(Compute.begin_prompt(ctx))
@@ -224,6 +224,7 @@ module Citron
       Compute.inputs(ctx, inputs)
       record_input_transform(ctx,width)
       dispatches.each { |kernel,params,groups,n,independent| record_grid(ctx,kernel,params,groups,n,independent) }
+      Compute.output(ctx,@output*4,width*@output_size*4) if bridge_out
     end
 
     # An independent dispatch has no barrier of its own: the next dispatch

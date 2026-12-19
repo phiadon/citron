@@ -212,13 +212,15 @@ module Citron
       park(@session_limit) if @target
       release_graph
       @lifetime = Compute::Lifetime.new
-      draft = DraftGraph.new(@draft,8,target:@model) if @draft
+      gpu = Integer(ENV.fetch("CITRON_DRAFT_GPU")) if @draft && ENV.key?("CITRON_DRAFT_GPU")
+      raise "split requires batch <= 2048" if gpu && batch>2048
+      draft = DraftGraph.new(@draft,8,target:@model,gpu:gpu) if @draft
       Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
-                         taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
+                         taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:!gpu,
                          lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
         @target = target
         target.images = @images if @images
-        draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
+        draft&.run(buffers:(gpu ? nil : target.draft_buffers),verifier:(gpu ? target : nil),lifetime:@lifetime) { |handle| @drafter = handle }
       end
       @configuration = key
     end

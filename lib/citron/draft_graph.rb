@@ -9,7 +9,8 @@ module Citron
     MATRIX_FORMAT = {'BF16'=>16, 'Q8_0'=>40, 'Q6_K'=>46}.freeze
     attr_reader :taps
 
-    def initialize(path,width,target:nil)
+    def initialize(path,width,target:nil,gpu:nil)
+      @gpu = gpu
       @model = GGUF.new(path)
       meta = @model.metadata
       @taps = meta.fetch('dflash.target_layers')
@@ -32,7 +33,7 @@ module Citron
       raise 'the draft needs target embeddings' unless @embedding_model
       @head = @model.tensors['output.weight'] || target&.tensors&.fetch('output.weight')
       raise 'the draft needs a target output projection' unless @head
-      @shared_head = target && %w[Q8_0 Q6_K].include?(@head.type) &&
+      @shared_head = !gpu && target && %w[Q8_0 Q6_K].include?(@head.type) &&
         (!@model.tensors.key?('output.weight') || matching_head?(target))
       validate_weights
       @width = width
@@ -65,7 +66,8 @@ module Citron
       @gate = reserve(width*256)
     end
 
-    def run(buffers:nil, lifetime:nil)
+    def run(buffers:nil, lifetime:nil, verifier:nil)
+      @verifier = verifier
       @buffers = buffers
       raise 'missing shared draft buffers' if (@shared_head && !buffers) || (buffers && buffers.size!=6)
       @kernels = {}
@@ -74,13 +76,14 @@ module Citron
       profile = ENV['CITRON_PROFILE_DRAFT']=='1'
       @profile_labels = [] if profile
       Compute.open(@words*4,code,profile_decode:profile,host_table_bytes:2*@vocab*512,
-                   parent:buffers&.first&.first,shared_buffers:buffers ? 6 : 0, lifetime:lifetime) do |ctx,upload|
+                   gpu_index:@gpu,parent:buffers&.first&.first,shared_buffers:buffers ? 6 : 0, lifetime:lifetime) do |ctx,upload|
         @ctx = ctx
+        warn "Draft GPU #{@gpu}: #{Compute.device_name(ctx)}" if @gpu
         buffers&.each_with_index { |(source,_),i| Compute.check(Compute.bind_shared_buffer(ctx,2+i,source)) }
         File.open(@model.path,'rb') do |io|
           @weights.each do |name,offset|
             if name=='output.weight' && @private_head_model
-              File.open(@private_head_model.path,'rb') { |f| Weights.load(f,@head,upload+offset*4,false) }
+              File.open(@private_head_model.path,'rb') { |f| Weights.load(f,@head,upload+offset*4,false,tile_words: @head.type=="BF16" ? nil : :compact) }
               next
             end
             t = @model.tensors.fetch(name)
@@ -130,6 +133,10 @@ module Citron
     def inject(pos,n,data=nil,source_row:0,defer:false)
       raise 'unconsumed draft features' if @pending_injection
       raise 'invalid feature batch' unless pos>=0 && n.between?(1,32) && source_row>=0
+      if @verifier
+        data = @verifier.features(n,source_row)
+        source_row = 0
+      end
       if @buffers
         raise 'expected resident feature taps' if data
       else

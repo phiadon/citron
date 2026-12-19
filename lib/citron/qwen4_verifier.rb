@@ -243,6 +243,13 @@ module Citron
         groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,**options)
         groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
       end
+      split = Integer(ENV.fetch('CITRON_SPLIT_GROUP','0'))
+      if split.positive?
+        raise 'split requires plain layers and host taps' if looped || (device_features && !taps.empty?)
+        raise 'invalid group boundary' unless split < groups.size-1
+        groups[split-1].bridge_out = groups[split].bridge_in = true
+        warn "Target split before group #{split}, arena MiB #{groups.map { |g| g.arena_bytes >> 20 }}"
+      end
       embedding = Qwen4Embedding.new(model)
       lifetime&.defer { embedding.close }
       bind = lambda do |active,device|
@@ -251,7 +258,8 @@ module Citron
         else
           g = groups.fetch(active.size)
           prev = [active.last[1],active.last[0].output] unless active.empty?
-          g.run(resident:true,previous:prev,gpu_index:gpu_index,readback:g==groups.last,lifetime:lifetime) do |ctx,arena,name|
+          index = split.positive? && active.size >= split ? 1 : gpu_index
+          g.run(resident:true,previous:prev,gpu_index:index,readback:g==groups.last,lifetime:lifetime) do |ctx,arena,name|
             bind.call(active+[[g,ctx,arena]],name)
           end
         end
@@ -354,12 +362,12 @@ module Citron
       taps + [[ctx,head.head_weight]]
     end
 
-    def features(count)
+    def features(count,start=0)
       if @pending_prompt_features
         Compute.check(Compute.run_chain(@chain,@active.size-1,Qwen4VerifierGraph::PROMPT_FEATURES))
         @pending_prompt_features = false
       end
-      layers = @active.filter_map { |g,_,arena| arena[g.tap*4,count*8192] if g.tap }
+      layers = @active.filter_map { |g,_,arena| arena[g.tap*4+start*8192,count*8192] if g.tap }
       raise 'expected five target feature taps' unless layers.size==5
       count.times.map { |i| layers.map { |data| data.byteslice(i*8192,8192) }.join }.join
     end

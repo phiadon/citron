@@ -85,7 +85,7 @@ module Citron
 
     private def release_graph
       @lifetime&.close
-      @lifetime = @configuration = @target = @drafter = nil
+      @lifetime = @configuration = @target = @drafter = @draft_costs = nil
       self.checkpoints = {}
     end
 
@@ -182,7 +182,10 @@ module Citron
       @drafter&.inject(boundary,1,defer:true)
       timings&.finish_prompt
       if @drafter
-        adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
+        if sampling.greedy_throughout?
+          @draft_costs ||= Array.new(8) { [0,0.0] } if ENV['CITRON_LEARN_COSTS'] == '1'
+          adaptive = DFlash2::AdaptiveWindow.new(@draft_costs)
+        end
         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
                        Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
       else
@@ -209,6 +212,13 @@ module Citron
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
       key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
       return if key == @configuration
+      # A private drafter has no descriptor referencing the old head.
+      reuse_heads = @draft && ENV.key?('CITRON_DRAFT_GPU') && !@looped && ENV['CITRON_HEAD_CACHE'] != '0'
+      if reuse_heads && @target && @configuration.first == batch
+        @target.switch_head(key,@model,@langfix,sampling)
+        @configuration = key
+        return
+      end
       park(@session_limit) if @target
       release_graph
       @lifetime = Compute::Lifetime.new
@@ -219,6 +229,7 @@ module Citron
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:!gpu,
                          lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
         @target = target
+        target.retain_heads(key,@lifetime) if reuse_heads
         target.images = @images if @images
         draft&.run(buffers:(gpu ? nil : target.draft_buffers),verifier:(gpu ? target : nil),lifetime:@lifetime) { |handle| @drafter = handle }
       end

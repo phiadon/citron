@@ -757,13 +757,22 @@ void citron_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count)
                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 }
 
-// Submit complete device-side schedules in order, with a single host wait for
-// the result. A speculative round can restore, checkpoint and verify here.
+static VkResult submit_batch(VkQueue queue, VkCommandBuffer *cmds, uint32_t count) {
+    VkSubmitInfo info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                         .commandBufferCount = count, .pCommandBuffers = cmds};
+    return vkQueueSubmit(queue, 1, &info, VK_NULL_HANDLE);
+}
+
+// Restore and checkpoint are local to each card. Submit those schedules
+// on GPU 1 while GPU 0 computes, then wait only for the residual dependency.
+// Single-device chains still need just one submission and one wait.
 static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n) {
     if (!count || !n || n > 3) return VK_ERROR_INITIALIZATION_FAILED;
-    VkQueue queue = groups[0]->queue;
-    VkCommandBuffer cmds[n * count];
-    uint32_t total = 0;
+    VkQueue first = groups[0]->queue;
+    Compute *boundary = NULL;
+    VkCommandBuffer left[n*count], right[n*count];
+    uint32_t l = 0, r = 0, ready = 0;
+    int bridge = -1;
     for (uint32_t s = 0; s < n; ++s) {
         uint32_t length = steps[2*s], mode = steps[2*s+1];
         if (!length || length > count || mode >= 2 + EXTRA_COMMANDS) return VK_ERROR_INITIALIZATION_FAILED;
@@ -772,25 +781,45 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
             VkCommandBuffer cmd = mode >= 2 ? c->extra[mode-2] :
                                   mode == 1 ? c->prompt_cmd : (c->decode_cmd ? c->decode_cmd : c->cmd);
             if (!cmd) return VK_ERROR_INITIALIZATION_FAILED;
-            if (queue != c->queue) {
-                VkSubmitInfo batch = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = total, .pCommandBuffers = cmds};
-                VkResult status = vkQueueSubmit(queue, 1, &batch, VK_NULL_HANDLE);
-                if (status != VK_SUCCESS) return status;
-                status = vkQueueWaitIdle(queue);
-                if (status != VK_SUCCESS) return status;
-                total = 0;
-                queue = c->queue;
-                // Snapshot/restore schedules have no residual dependency.
-                for (unsigned k=0; k<c->bridges; ++k)
-                    if (c->bridge[k].cmd == cmd)
-                        memcpy(c->bridge[k].to,c->bridge[k].from,c->bridge[k].bytes);
+            if (c->queue == first) {
+                if (i && groups[i-1]->queue != first) return VK_ERROR_INITIALIZATION_FAILED;
+                left[l++] = cmd;
+                continue;
             }
-            cmds[total++] = cmd;
+            if (!boundary) boundary = c;
+            if (c->queue != boundary->queue) return VK_ERROR_INITIALIZATION_FAILED;
+            if (c == boundary) {
+                for (unsigned k = 0; k < c->bridges; ++k) {
+                    if (c->bridge[k].cmd != cmd) continue;
+                    if (s+1 != n) return VK_ERROR_INITIALIZATION_FAILED;
+                    bridge = (int)k;
+                    ready = r;
+                }
+            }
+            right[r++] = cmd;
         }
     }
-    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = total, .pCommandBuffers = cmds};
-    VkResult rc = vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE);
-    return rc == VK_SUCCESS ? vkQueueWaitIdle(queue) : rc;
+    VkResult rc = submit_batch(first,left,l);
+    if (rc != VK_SUCCESS) return rc;
+    if (!boundary) return vkQueueWaitIdle(first);
+    VkQueue second = boundary->queue;
+    if (bridge < 0) ready = r;
+    if (ready) rc = submit_batch(second,right,ready);
+    VkResult wait = vkQueueWaitIdle(first);
+    if (rc != VK_SUCCESS) return rc;
+    if (wait != VK_SUCCESS) {
+        if (ready) vkQueueWaitIdle(second);
+        return wait;
+    }
+    if (bridge >= 0) {
+        memcpy(boundary->bridge[bridge].to,boundary->bridge[bridge].from,boundary->bridge[bridge].bytes);
+        rc = submit_batch(second,right+ready,r-ready);
+        if (rc != VK_SUCCESS) {
+            if (ready) vkQueueWaitIdle(second);
+            return rc;
+        }
+    }
+    return vkQueueWaitIdle(second);
 }
 
 int citron_run_chain(Compute **groups, uint32_t count, int mode) {

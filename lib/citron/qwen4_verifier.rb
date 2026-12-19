@@ -280,6 +280,45 @@ module Citron
       @penalty_history = [] if sampling&.penalties?
     end
 
+    # The original head belongs to the trunk lifetime. Additional heads are
+    # independent children of the last trunk context, never of one another.
+    def retain_heads(key, lifetime)
+      @base_key = key
+      @base_head = @active.last
+      @heads = {}
+      lifetime.defer { @heads.each_value { |_,owner| owner.close } }
+    end
+
+    def switch_head(key, model, langfix, sampling)
+      raise 'cannot change head during verification' if @pending
+      if key == @base_key
+        head = @base_head
+      elsif (entry = @heads.delete(key))
+        @heads[key] = entry
+        head = entry.first
+      else
+        # Keep at most two additional projections (about 415 MiB each).
+        @heads.shift.last.last.close if @heads.size >= 2
+        owner = Compute::Lifetime.new
+        begin
+          graph = Qwen4VerifierGraph.new(model,[],@capacity,batch:8,logits:true,
+                                         langfix:langfix,candidates:key[1],sampling:sampling)
+          trunk,ctx = @active[-2]
+          graph.run(resident:true,previous:[ctx,trunk.output],readback:true,lifetime:owner) do |handle,arena,_|
+            head = [graph,handle,arena]
+          end
+          @heads[key] = [head,owner]
+        rescue StandardError
+          owner.close
+          raise
+        end
+      end
+      @active[-1] = head
+      @chain[-1] = head[1]
+      @candidates = key[1]
+      @penalty_history = sampling.penalties? ? Images.plain(@tokens.last(Sampling::HISTORY)) : nil
+    end
+
     attr_reader :tokens, :images
     attr_writer :langfix_phase
 

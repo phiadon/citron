@@ -1,3 +1,4 @@
+require 'json'
 require_relative 'qwen4_verifier'
 require_relative 'draft_graph'
 
@@ -11,7 +12,17 @@ module Citron
       RELATIVE_COST = [1.0,1.20,1.25,1.31,1.52,1.72,1.75,1.69].freeze
       attr_reader :shortened, :lengthened
 
-      def initialize
+      # Keep measured relative costs across requests on this graph, but
+      # never share proposal probabilities or token data between requests.
+      def initialize(calibration=nil)
+        @calibration = calibration
+        @relative = RELATIVE_COST.dup
+        if calibration && calibration[0].first >= 8
+          unit = calibration[0].last
+          calibration.each_with_index do |(count,mean),i|
+            @relative[i] = (mean/unit).clamp(0.75,4.0) if count >= 8 && unit.positive?
+          end
+        end
         @hits = Array.new(8,0.0)
         @seen = Array.new(8,0.0)
         @cost = Array.new(8)
@@ -40,7 +51,13 @@ module Citron
 
       def observe(accepted,seconds)
         n = @selected.size
-        unit = seconds/RELATIVE_COST.fetch(n)
+        if @calibration && seconds.positive?
+          count,mean = @calibration[n]
+          # Bound the effect of scheduling stalls on an established estimate.
+          observation = count >= 8 ? seconds.clamp(mean*0.5,mean*2) : seconds
+          @calibration[n] = [count+1,mean+(observation-mean)/[count+1,64].min]
+        end
+        unit = seconds/@relative.fetch(n)
         @unit = @unit ? 0.9*@unit+0.1*unit : unit
         @cost[n] = 0.8*cost(n)+0.2*seconds
         @rounds += 1
@@ -57,12 +74,14 @@ module Citron
       private
 
       def bucket(p) = [(p*8).to_i,7].min
-      def cost(n) = @cost[n] || @unit*RELATIVE_COST.fetch(n)
+      def cost(n) = @cost[n] || @unit*@relative.fetch(n)
     end
 
     def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive)
       rounds = emitted = proposed = accepted = 0
       elapsed = Hash.new(0.0)
+      profile = ENV['CITRON_DRAFT_STATS'] == '1'
+      widths = Array.new(8) { [0,0,0.0] } if profile
       emit = lambda do |id|
         break false if Vocab.eog?(vocab,id)
         yield id
@@ -81,7 +100,7 @@ module Citron
           next
         end
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        round_start = t if adaptive
+        round_start = t if adaptive || profile
         proposals = DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive)
         elapsed[:inject_and_draft] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -93,13 +112,27 @@ module Citron
         v.commit(1+good,defer:true)
         handle.inject(pos,1+good,defer:true)
         elapsed[:commit] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
-        adaptive.observe(good,Process.clock_gettime(Process::CLOCK_MONOTONIC)-round_start) if adaptive
+        if adaptive || profile
+          seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC)-round_start
+          adaptive&.observe(good,seconds)
+          if profile
+            bucket = widths[proposals.size]
+            bucket[0] += 1
+            bucket[1] += good
+            bucket[2] += seconds
+          end
+        end
         rounds += 1
         accepted += good
         proposed += proposals.size
         proposals.first(good).each { |id,_| live=emit.call(id); break unless live }
         anchor = next_id
         live=emit.call(anchor) if live
+      end
+      if profile && rounds.positive?
+        stats = {rounds:rounds,emitted:emitted,proposed:proposed,accepted:accepted,
+                 seconds:elapsed,widths:widths}
+        warn "citron_draft #{JSON.generate(stats)}"
       end
       [rounds,emitted,proposed,accepted,elapsed]
     end
